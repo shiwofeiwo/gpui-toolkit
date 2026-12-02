@@ -231,7 +231,11 @@ impl Launcher {
             cx.notify();
             return;
         }
-        cx.global::<AppState>().clipboard.set_text(&text);
+        if let Err(err) = cx.global::<AppState>().clipboard.set_text(&text) {
+            self.notice = Some(format!("Could not copy: {err}"));
+            cx.notify();
+            return;
+        }
         if paste {
             close_launcher(window, cx);
             paste_into_previous_app();

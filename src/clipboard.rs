@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -56,8 +57,13 @@ pub fn now_ms() -> i64 {
 }
 
 enum Command {
-    SetText { text: String, ack: Sender<()> },
-    Clear { ack: Sender<()> },
+    SetText {
+        text: String,
+        ack: Sender<Result<(), String>>,
+    },
+    Clear {
+        ack: Sender<()>,
+    },
 }
 
 struct Shared {
@@ -109,19 +115,15 @@ impl ClipboardService {
     }
 
     /// Replace the system clipboard, then wait until the watcher has applied it.
-    pub fn set_text(&self, text: &str) {
+    pub fn set_text(&self, text: &str) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self
-            .commands
+        self.commands
             .send(Command::SetText {
                 text: text.to_string(),
                 ack: ack_tx,
             })
-            .is_err()
-        {
-            return;
-        }
-        let _ = ack_rx.recv_timeout(Duration::from_millis(400));
+            .map_err(|_| "Clipboard worker is unavailable".to_string())?;
+        wait_for_write(ack_rx)
     }
 
     pub fn clear(&self) {
@@ -133,6 +135,11 @@ impl ClipboardService {
     }
 }
 
+fn wait_for_write(ack: Receiver<Result<(), String>>) -> Result<(), String> {
+    ack.recv_timeout(Duration::from_millis(400))
+        .map_err(|err| format!("Clipboard worker did not respond: {err}"))?
+}
+
 fn watch_loop(shared: Arc<Shared>, commands: Receiver<Command>) {
     let mut clipboard = arboard::Clipboard::new().ok();
     let mut last_seen = String::new();
@@ -140,24 +147,29 @@ fn watch_loop(shared: Arc<Shared>, commands: Receiver<Command>) {
         while let Ok(command) = commands.try_recv() {
             match command {
                 Command::SetText { text, ack } => {
+                    let result = (|| {
+                        if clipboard.is_none() {
+                            clipboard =
+                                Some(arboard::Clipboard::new().map_err(|err| err.to_string())?);
+                        }
+                        clipboard
+                            .as_mut()
+                            .expect("clipboard initialized")
+                            .set_text(text.clone())
+                            .map_err(|err| err.to_string())?;
+                        last_seen = text;
+                        Ok(())
+                    })();
+                    let _ = ack.send(result);
+                }
+                Command::Clear { ack } => {
+                    clear_history(&shared);
                     if clipboard.is_none() {
                         clipboard = arboard::Clipboard::new().ok();
                     }
-                    if let Some(board) = clipboard.as_mut() {
-                        if board.set_text(text.clone()).is_ok() {
-                            last_seen = text;
-                        }
+                    if let Some(text) = clipboard.as_mut().and_then(|board| board.get_text().ok()) {
+                        last_seen = text;
                     }
-                    let _ = ack.send(());
-                }
-                Command::Clear { ack } => {
-                    {
-                        let mut items = shared.items.lock().unwrap_or_else(|err| err.into_inner());
-                        items.clear();
-                        save_history(&shared.path, &items);
-                    }
-                    bump(&shared);
-                    last_seen.clear();
                     let _ = ack.send(());
                 }
             }
@@ -168,19 +180,31 @@ fn watch_loop(shared: Arc<Shared>, commands: Receiver<Command>) {
         }
         if let Some(board) = clipboard.as_mut() {
             if let Ok(text) = board.get_text() {
-                if text != last_seen {
-                    last_seen = text.clone();
-                    let mut items = shared.items.lock().unwrap_or_else(|err| err.into_inner());
-                    if record_clip(&mut items, &text, now_ms(), HISTORY_LIMIT) {
-                        save_history(&shared.path, &items);
-                        drop(items);
-                        bump(&shared);
-                    }
-                }
+                observe_clipboard(&shared, &mut last_seen, text);
             }
         }
 
         thread::sleep(Duration::from_millis(350));
+    }
+}
+
+fn clear_history(shared: &Shared) {
+    let mut items = shared.items.lock().unwrap_or_else(|err| err.into_inner());
+    items.clear();
+    save_history(&shared.path, &items);
+    drop(items);
+    bump(shared);
+}
+
+fn observe_clipboard(shared: &Shared, last_seen: &mut String, text: String) {
+    if text != *last_seen {
+        *last_seen = text.clone();
+        let mut items = shared.items.lock().unwrap_or_else(|err| err.into_inner());
+        if record_clip(&mut items, &text, now_ms(), HISTORY_LIMIT) {
+            save_history(&shared.path, &items);
+            drop(items);
+            bump(shared);
+        }
     }
 }
 
@@ -193,6 +217,10 @@ fn bump(shared: &Shared) {
 }
 
 fn load_history(path: &Path) -> Vec<ClipItem> {
+    if let Err(err) = secure_history(path) {
+        eprintln!("could not secure clipboard history: {err}");
+        return Vec::new();
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -211,9 +239,6 @@ fn load_history(path: &Path) -> Vec<ClipItem> {
 }
 
 fn save_history(path: &Path, items: &[ClipItem]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let stored: Vec<StoredClip> = items
         .iter()
         .map(|item| StoredClip {
@@ -222,7 +247,56 @@ fn save_history(path: &Path, items: &[ClipItem]) {
         })
         .collect();
     if let Ok(json) = serde_json::to_string_pretty(&stored) {
-        let _ = fs::write(path, json);
+        if let Err(err) = write_history(path, json.as_bytes()) {
+            eprintln!("could not save clipboard history: {err}");
+        }
+    }
+}
+
+fn secure_history(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            builder.mode(0o700);
+            builder.create(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        builder.create(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+fn write_history(path: &Path, contents: &[u8]) -> io::Result<()> {
+    secure_history(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
+        file.write_all(contents)
+    }
+    #[cfg(not(unix))]
+    {
+        options.truncate(true).open(path)?.write_all(contents)
     }
 }
 
@@ -286,5 +360,75 @@ mod tests {
         }
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].text, "4");
+    }
+
+    fn test_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "gpui-toolkit-{name}-{}-{}",
+                std::process::id(),
+                now_ms()
+            ))
+            .join("history.json")
+    }
+
+    #[test]
+    fn clearing_keeps_current_clipboard_seen() {
+        let path = test_path("clear");
+        let shared = Shared {
+            items: Mutex::new(Vec::new()),
+            generation: Mutex::new(0),
+            path: path.clone(),
+        };
+        let mut last_seen = String::new();
+        observe_clipboard(&shared, &mut last_seen, "secret".into());
+        clear_history(&shared);
+        observe_clipboard(&shared, &mut last_seen, "secret".into());
+        assert!(load_history(&path).is_empty());
+        observe_clipboard(&shared, &mut last_seen, "new".into());
+        assert_eq!(load_history(&path)[0].text, "new");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn write_acknowledgement_reports_failures_and_timeout() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("clipboard unavailable".into())).unwrap();
+        assert_eq!(wait_for_write(rx).unwrap_err(), "clipboard unavailable");
+        let (tx, rx) = mpsc::channel();
+        assert!(wait_for_write(rx).is_err());
+        drop(tx);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert!(wait_for_write(rx).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_permissions_are_private_for_new_and_existing_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = test_path("permissions");
+        save_history(&path, &[]);
+        let parent = path.parent().unwrap();
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        load_history(&path);
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(parent).unwrap();
     }
 }

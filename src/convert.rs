@@ -17,7 +17,7 @@ pub struct Conversion {
 /// Every conversion that applies to `input`, including hashes.
 pub fn conversions(input: &str) -> Vec<Conversion> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.is_empty() {
         return Vec::new();
     }
 
@@ -58,7 +58,7 @@ pub fn conversions(input: &str) -> Vec<Conversion> {
         out.push(regex);
     }
 
-    out.extend(hashes(trimmed));
+    out.extend(hashes(input));
     out
 }
 
@@ -238,7 +238,6 @@ fn test_regex(input: &str) -> Option<Conversion> {
     };
     let matches: Vec<String> = re
         .captures_iter(&subject)
-        .take(8)
         .map(|captures| {
             let full = captures
                 .get(0)
@@ -258,14 +257,19 @@ fn test_regex(input: &str) -> Option<Conversion> {
             }
         })
         .collect();
-    let count = re.find_iter(&subject).count();
+    let count = matches.len();
     let detail = if count == 0 {
         "No matches".to_string()
     } else {
         format!(
             "{count} match{}: {}",
             if count == 1 { "" } else { "es" },
-            matches.join(" · ")
+            matches
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ")
         )
     };
     let text = if matches.is_empty() {
@@ -444,7 +448,34 @@ mod tests {
     }
 
     #[test]
+    fn hashes_include_whitespace() {
+        let items = conversions("abc\n");
+        assert_eq!(
+            by_id(&items, "md5").text,
+            "0bee89b07a248e27c83fc3d5951213c1"
+        );
+        assert_eq!(
+            by_id(&items, "sha256").text,
+            "edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb"
+        );
+        let whitespace = conversions(" ");
+        assert_eq!(
+            by_id(&whitespace, "md5").text,
+            "7215ee9c7d9dc229d2921a40e899ec5f"
+        );
+        assert_eq!(whitespace.len(), 2);
+    }
+
+    #[test]
+    fn regex_copies_all_matches() {
+        let items = conversions("\\d+:::1 2 3 4 5 6 7 8 9 10");
+        let regex = by_id(&items, "regex");
+        assert!(regex.detail.starts_with("10 matches:"));
+        assert_eq!(regex.text, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+    }
+
+    #[test]
     fn empty_panel_explains_itself() {
-        assert_eq!(panel_results("  ")[0].id, "hint");
+        assert_eq!(panel_results("")[0].id, "hint");
     }
 }
