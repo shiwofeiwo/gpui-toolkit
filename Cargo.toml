@@ -1,0 +1,51 @@
+[package]
+name = "gpui-toolkit"
+version = "0.1.0"
+edition = "2021"
+description = "A keyboard-first desktop tool host built with GPUI and GPUI Kit."
+license = "MIT"
+publish = false
+rust-version = "1.92"
+
+[lib]
+name = "gpui_toolkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpui-toolkit"
+path = "src/main.rs"
+
+[dependencies]
+arboard = "3"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+enigo = "0.6"
+global-hotkey = "0.8"
+gpui-kit = "0.12"
+hex = "0.4"
+md-5 = "0.10"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+
+# Debug builds of GPUI and GPUI Kit are too slow to use as a launcher.
+# These overrides keep application code debuggable while the framework runs
+# optimized. They only take effect from the workspace/package root.
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+
+[profile.release]
+strip = "symbols"
